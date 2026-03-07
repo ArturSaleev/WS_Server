@@ -261,6 +261,11 @@ func sendHTTP(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("sent"))
 }
 
+func pingHandler(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("ok"))
+}
+
 func main() {
 	hub := newHub()
 	go hub.run()
@@ -272,6 +277,8 @@ func main() {
 	http.HandleFunc("/send", func(w http.ResponseWriter, r *http.Request) {
 		sendHTTP(hub, w, r)
 	})
+
+	http.HandleFunc("/ping", pingHandler)
 
 	log.Println("server started :8080")
 
