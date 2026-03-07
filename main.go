@@ -2,262 +2,278 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
-	"io/ioutil"
 	"log"
 	"net/http"
-	"os"
 	"sync"
+	"time"
 )
 
-// Структура сообщения
 type Message struct {
 	Type    string   `json:"type"`
 	Message string   `json:"message"`
-	Room    string   `json:"room,omitempty"`     // Новый параметр Room, он может быть пустым
-	UserIDs []string `json:"user_ids,omitempty"` // Этот параметр может быть пустым, если Room не пустой
+	Room    string   `json:"room,omitempty"`
+	UserIDs []string `json:"user_ids,omitempty"`
 }
 
-// Структура для хранения WebSocket соединений с привязкой к пользователям
 type Client struct {
-	conn *websocket.Conn
 	id   string
+	room string
+	conn *websocket.Conn
+	send chan []byte
+	hub  *Hub
 }
 
-type Config struct {
-	ServerMode   string `json:"server_mode"`    // http или https
-	CertFilePath string `json:"cert_file_path"` // Путь к сертификату
-	KeyFilePath  string `json:"key_file_path"`  // Путь к ключу
-	Port         string `json:"port"`           // Порт для подключения
+type Hub struct {
+	clients    map[string]*Client
+	rooms      map[string]map[string]*Client
+	register   chan *Client
+	unregister chan *Client
+	broadcast  chan Message
+	mutex      sync.RWMutex
 }
 
-var rooms = make(map[string][]string)
-
-var (
-	clients      = make(map[string]*Client) // Хранение пользователей по ID
-	clientsMutex sync.Mutex                 // Мьютекс для синхронизации доступа к клиентам
-	upgrader     = websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool { return true },
-	}
+const (
+	pongWait   = 60 * time.Second
+	pingPeriod = (pongWait * 9) / 10
 )
 
-// Загрузка конфигурации из файла
-func loadConfig() (*Config, error) {
-	file, err := os.Open("config.json")
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	config := &Config{}
-	decoder := json.NewDecoder(file)
-	err = decoder.Decode(config)
-	if err != nil {
-		return nil, err
-	}
-
-	return config, nil
+var upgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
-func enableCors(w *http.ResponseWriter) {
-	(*w).Header().Set("Access-Control-Allow-Origin", "*")
+func newHub() *Hub {
+	return &Hub{
+		clients:    make(map[string]*Client),
+		rooms:      make(map[string]map[string]*Client),
+		register:   make(chan *Client),
+		unregister: make(chan *Client),
+		broadcast:  make(chan Message),
+	}
 }
 
-// Обработка сообщений от клиента через WebSocket
-func handleMessages(conn *websocket.Conn, userID string) {
-	defer conn.Close()
+func (h *Hub) run() {
+	for {
+		select {
+
+		case client := <-h.register:
+
+			h.mutex.Lock()
+			h.clients[client.id] = client
+
+			if client.room != "" {
+				if h.rooms[client.room] == nil {
+					h.rooms[client.room] = make(map[string]*Client)
+				}
+				h.rooms[client.room][client.id] = client
+			}
+
+			h.mutex.Unlock()
+
+		case client := <-h.unregister:
+
+			h.mutex.Lock()
+
+			delete(h.clients, client.id)
+
+			if client.room != "" {
+				delete(h.rooms[client.room], client.id)
+			}
+
+			close(client.send)
+
+			h.mutex.Unlock()
+
+		case msg := <-h.broadcast:
+
+			if msg.Room != "" {
+
+				h.mutex.RLock()
+				room := h.rooms[msg.Room]
+				h.mutex.RUnlock()
+
+				data, _ := json.Marshal(msg)
+
+				for _, c := range room {
+					select {
+					case c.send <- data:
+					default:
+						close(c.send)
+					}
+				}
+
+			} else if len(msg.UserIDs) > 0 {
+
+				data, _ := json.Marshal(msg)
+
+				h.mutex.RLock()
+
+				for _, id := range msg.UserIDs {
+					if c, ok := h.clients[id]; ok {
+						c.send <- data
+					}
+				}
+
+				h.mutex.RUnlock()
+			}
+		}
+	}
+}
+
+func (c *Client) readPump() {
+
+	defer func() {
+		c.hub.unregister <- c
+		c.conn.Close()
+	}()
+
+	c.conn.SetReadDeadline(time.Now().Add(pongWait))
+
+	c.conn.SetPongHandler(func(string) error {
+		c.conn.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
+	})
 
 	for {
-		// Чтение сообщения от клиента
-		_, msg, err := conn.ReadMessage()
+
+		_, msg, err := c.conn.ReadMessage()
+
 		if err != nil {
-			log.Printf("Error reading message: %v", err)
-			clientsMutex.Lock()
-			delete(clients, userID)
-			clientsMutex.Unlock()
 			break
 		}
 
-		// Парсинг JSON сообщения
-		var msgObj Message
-		if err := json.Unmarshal(msg, &msgObj); err != nil {
-			log.Printf("Error unmarshalling message: %v", err)
+		var m Message
+
+		if err := json.Unmarshal(msg, &m); err != nil {
 			continue
 		}
 
-		// Проверка на заполненность Room и UserIDs
-		if msgObj.Room != "" {
-			// Отправляем сообщение всем пользователям в этой комнате
-			sendToRoom(msgObj)
-		} else if len(msgObj.UserIDs) > 0 {
-			// Если Room пустой, отправляем по UserIDs
-			clientsMutex.Lock()
-			for _, id := range msgObj.UserIDs {
-				if client, ok := clients[id]; ok {
-					err := client.conn.WriteMessage(websocket.TextMessage, msg)
-					if err != nil {
-						log.Printf("Error sending message to client %s: %v", id, err)
-					}
-				}
-			}
-			clientsMutex.Unlock()
-		}
+		c.hub.broadcast <- m
 	}
 }
 
-func sendToRoom(msgObj Message) {
-	clientsMutex.Lock()
-	defer clientsMutex.Unlock()
+func (c *Client) writePump() {
 
-	// Получаем список пользователей в комнате
-	roomID := msgObj.Room
-	usersInRoom, exists := rooms[roomID]
-	if !exists {
-		log.Printf("Room %s does not exist", roomID)
-		return
-	}
+	ticker := time.NewTicker(pingPeriod)
 
-	// Отправляем сообщение всем пользователям в этой комнате
-	for _, userID := range usersInRoom {
-		if client, ok := clients[userID]; ok {
-			err := client.conn.WriteMessage(websocket.TextMessage, []byte(msgObj.Message))
+	defer func() {
+		ticker.Stop()
+		c.conn.Close()
+	}()
+
+	for {
+		select {
+
+		case msg, ok := <-c.send:
+
+			if !ok {
+				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				return
+			}
+
+			err := c.conn.WriteMessage(websocket.TextMessage, msg)
+
 			if err != nil {
-				log.Printf("Error sending message to client %s: %v", userID, err)
+				return
+			}
+
+		case <-ticker.C:
+
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
 			}
 		}
 	}
 }
 
-func joinRoom(userID, roomID string) {
-	clientsMutex.Lock()
-	defer clientsMutex.Unlock()
+func serveWS(hub *Hub, w http.ResponseWriter, r *http.Request) {
 
-	// Добавляем пользователя в комнату
-	rooms[roomID] = append(rooms[roomID], userID)
-	log.Printf("User %s joined room %s", userID, roomID)
-}
-
-// Обработчик WebSocket-соединений
-func handleWebSocket(w http.ResponseWriter, r *http.Request) {
-
-	enableCors(&w)
-	// Преобразование HTTP-соединения в WebSocket
 	conn, err := upgrader.Upgrade(w, r, nil)
+
 	if err != nil {
-		log.Printf("Error upgrading connection: %v", err)
 		return
 	}
 
-	// Получаем user_id из запроса
 	userID := r.URL.Query().Get("user_id")
 	roomID := r.URL.Query().Get("room_id")
 
-	if userID == "" {
-		log.Println("User ID is required")
+	if _, err := uuid.Parse(userID); err != nil {
 		conn.Close()
 		return
 	}
 
-	// Добавляем клиента
-	clientsMutex.Lock()
-	clients[userID] = &Client{conn: conn, id: userID}
-	clientsMutex.Unlock()
-
-	log.Printf("User %s connected", userID)
-
 	if roomID != "" {
-		joinRoom(userID, roomID)
+		if _, err := uuid.Parse(roomID); err != nil {
+			conn.Close()
+			return
+		}
 	}
 
-	// Обрабатываем сообщения от клиента
-	handleMessages(conn, userID)
+	client := &Client{
+		id:   userID,
+		room: roomID,
+		conn: conn,
+		send: make(chan []byte, 256),
+		hub:  hub,
+	}
+
+	hub.register <- client
+
+	go client.writePump()
+	go client.readPump()
 }
 
-// Обработчик POST запросов для отправки сообщений
-func sendMessage(w http.ResponseWriter, r *http.Request) {
-	// Чтение и парсинг POST запроса
+func sendHTTP(hub *Hub, w http.ResponseWriter, r *http.Request) {
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
 	var msg Message
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(&msg); err != nil {
+
+	err := json.NewDecoder(r.Body).Decode(&msg)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	clientsMutex.Lock()
-	defer clientsMutex.Unlock()
-
-	// Если user_ids не пустой, отправляем только этим пользователям
-	if len(msg.UserIDs) > 0 {
-		sendToUsers(msg.UserIDs, msg)
-	} else if msg.Room != "" {
-		// Если user_ids пустой, но указана комната, отправляем всем из комнаты
-		usersInRoom, exists := rooms[msg.Room]
-		if !exists {
-			http.Error(w, "Room not found", http.StatusNotFound)
+	// валидация room uuid
+	if msg.Room != "" {
+		if _, err := uuid.Parse(msg.Room); err != nil {
+			http.Error(w, "invalid room uuid", http.StatusBadRequest)
 			return
 		}
-		sendToUsers(usersInRoom, msg)
-	} else {
-		// Если и user_ids, и room пустые — ошибка
-		http.Error(w, "No recipients specified", http.StatusBadRequest)
-		return
 	}
 
-	// Ответ на POST запрос
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, "Message sent")
-}
-
-// Вспомогательная функция для отправки сообщения списку пользователей
-func sendToUsers(userIDs []string, msg Message) {
-	for _, id := range userIDs {
-		if client, ok := clients[id]; ok {
-			messageJSON, err := json.Marshal(msg)
-			if err != nil {
-				log.Printf("Error marshalling message: %v", err)
-				continue
-			}
-			err = client.conn.WriteMessage(websocket.TextMessage, messageJSON)
-			if err != nil {
-				log.Printf("Error sending message to client %s: %v", id, err)
-			}
-		} else {
-			log.Printf("Client %s not connected", id)
+	// валидация user_ids
+	for _, id := range msg.UserIDs {
+		if _, err := uuid.Parse(id); err != nil {
+			http.Error(w, "invalid user uuid", http.StatusBadRequest)
+			return
 		}
 	}
+
+	hub.broadcast <- msg
+
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("sent"))
 }
 
 func main() {
-	config, err := loadConfig()
-	if err != nil {
-		log.Fatalf("Error loading config: %v", err)
-	}
+	hub := newHub()
+	go hub.run()
 
-	// Обработчики
-	http.HandleFunc("/ws", handleWebSocket) // WebSocket соединения
-	http.HandleFunc("/send", sendMessage)   // POST запрос для отправки сообщений
+	http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		serveWS(hub, w, r)
+	})
 
-	// Запуск сервера
-	port := config.Port
-	if config.ServerMode == "https" {
-		certFile := config.CertFilePath
-		keyFile := config.KeyFilePath
-		if _, err := ioutil.ReadFile(certFile); err != nil {
-			log.Fatalf("Error reading cert file: %v", err)
-		}
-		if _, err := ioutil.ReadFile(keyFile); err != nil {
-			log.Fatalf("Error reading key file: %v", err)
-		}
+	http.HandleFunc("/send", func(w http.ResponseWriter, r *http.Request) {
+		sendHTTP(hub, w, r)
+	})
 
-		log.Printf("Starting HTTPS server on :%s", port)
-		if err := http.ListenAndServeTLS(":"+port, certFile, keyFile, nil); err != nil {
-			log.Fatalf("Error starting HTTPS server: %v", err)
-		}
-	} else {
-		log.Printf("Starting HTTP server on :%s", port)
-		if err := http.ListenAndServe(":"+port, nil); err != nil {
-			log.Fatalf("Error starting HTTP server: %v", err)
-		}
-	}
+	log.Println("server started :8080")
+
+	http.ListenAndServe(":8080", nil)
 }
