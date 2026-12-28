@@ -3,6 +3,7 @@
   "cert_file_path": "/path/to/cert.pem",
   "key_file_path": "/path/to/key.pem",
   "port": "8080",
+  "allowed_origins": [],
   "ws_allow_client_messages": false,
   "ws_allowed_senders": ["b6d3f7c4-6e89-4b0c-9e5a-27a8c2e5b7c3"]
 }
