@@ -1,3 +1,8 @@
-.idea
-build
+.idea/
 .DS_Store
+/build/
+/dist/
+/ws_server
+/ws_server.exe
+*.test
+*.pem
