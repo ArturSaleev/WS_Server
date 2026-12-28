@@ -18,7 +18,7 @@ for os in linux windows darwin; do
       zip -jq "$file" "$stage"/*
     else
       file="dist/$name.tar.gz"
-      tar -czf "$file" -C "$stage" .
+      COPYFILE_DISABLE=1 tar -czf "$file" -C "$stage" .
     fi
     archives+=("${file#dist/}")
     rm "$stage/$bin"
